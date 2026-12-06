@@ -1,0 +1,42 @@
+services:
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: biotrack-ai:latest
+    container_name: biotrack-dashboard
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Europe/Warsaw # Change to your local timezone
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./.garminconnect:/app/.garminconnect
+      - ./reports:/app/reports
+      - ./logs:/app/logs
+      - ./profile.md:/app/profile.md:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  worker:
+    image: biotrack-ai:latest
+    container_name: biotrack-worker
+    profiles:
+      - worker
+    env_file:
+      - .env
+    environment:
+      - TZ=Europe/Warsaw # Change to your local timezone
+    volumes:
+      - ./.garminconnect:/app/.garminconnect
+      - ./reports:/app/reports
+      - ./logs:/app/logs
+      - ./profile.md:/app/profile.md:ro
+      - ./google-sa.json:/app/google-sa.json:ro
+    entrypoint: ["python", "main.py"]
