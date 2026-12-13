@@ -1,9 +1,10 @@
-"""Service for appending daily telemetry and AI reports to Google Docs."""
+"""Service for appending and updating daily telemetry and AI reports in Google Docs."""
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,9 +18,14 @@ logger = logging.getLogger(__name__)
 SCOPES = ["https://www.googleapis.com/auth/documents"]
 LOCAL_TZ = ZoneInfo(os.getenv("TZ", "UTC"))
 
+# Patterns matching the start of any top-level entry block in the documents
+ENTRY_HEADER_PATTERN = re.compile(
+    r"^(?:#\s+BioTrack AI Report\s+—\s+\d{4}-\d{2}-\d{2}|##\s+Telemetry:\s+\d{4}-\d{2}-\d{2})\s*$"
+)
+
 
 class GDocsService:
-    """Handles appending formatted entries to the end of Google Docs documents."""
+    """Handles appending and overwriting formatted entries in Google Docs documents."""
 
     def __init__(
         self,
@@ -42,43 +48,118 @@ class GDocsService:
         self.telemetry_doc_id = (telemetry_doc_id or "").strip() or None
         self.reports_doc_id = (reports_doc_id or "").strip() or None
 
-    def _get_document_text_and_end_index(self, doc_id: str) -> tuple[str, int]:
-        """Fetch full document text and the ending insertion index."""
+    def _get_document_paragraphs(
+        self, doc_id: str
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Fetch document paragraphs (text, startIndex, endIndex) and the ending insertion index."""
         doc = self.service.documents().get(documentId=doc_id).execute()
         content = doc.get("body", {}).get("content", [])
 
-        chunks: list[str] = []
+        paragraphs: list[dict[str, Any]] = []
         end_index = 1
+
         for element in content:
             if "endIndex" in element:
                 end_index = element["endIndex"]
             paragraph = element.get("paragraph")
             if not paragraph:
                 continue
+
+            text_parts: list[str] = []
             for elem in paragraph.get("elements", []):
                 text_run = elem.get("textRun")
                 if text_run and "content" in text_run:
-                    chunks.append(text_run["content"])
+                    text_parts.append(text_run["content"])
 
-        full_text = "".join(chunks)
-        insert_index = max(1, end_index - 1)
-        return full_text, insert_index
+            paragraphs.append(
+                {
+                    "text": "".join(text_parts),
+                    "start_index": element.get("startIndex", 1),
+                    "end_index": element.get("endIndex", 1),
+                }
+            )
 
-    def _append_block_if_missing(
+        doc_end_insert_index = max(1, end_index - 1)
+        return paragraphs, doc_end_insert_index
+
+    def _upsert_block(
         self, doc_id: str, unique_header: str, block_text: str, label: str
     ) -> bool:
-        """Append a text block to the end of the document if the header does not exist yet."""
-        full_text, insert_index = self._get_document_text_and_end_index(doc_id)
+        """Append a text block to the end of the document or overwrite an existing block with the same header."""
+        paragraphs, doc_end_index = self._get_document_paragraphs(doc_id)
 
-        if unique_header in full_text:
+        target_idx: int | None = None
+        for idx, para in enumerate(paragraphs):
+            if unique_header in para["text"]:
+                target_idx = idx
+                break
+
+        requests: list[dict[str, Any]] = []
+
+        if target_idx is not None:
+            # Rewind deletion start past any blank separator paragraphs immediately preceding
+            # the header so repeated updates do not accumulate extra empty lines.
+            start_para_idx = target_idx
+            while (
+                start_para_idx > 0
+                and paragraphs[start_para_idx - 1]["text"].strip() == ""
+            ):
+                start_para_idx -= 1
+
+            delete_start = paragraphs[start_para_idx]["start_index"]
+
+            # Locate the next top-level entry header to determine the end of the current block.
+            next_entry_idx: int | None = None
+            for idx in range(target_idx + 1, len(paragraphs)):
+                line_stripped = paragraphs[idx]["text"].strip()
+                if ENTRY_HEADER_PATTERN.match(line_stripped):
+                    next_entry_idx = idx
+                    break
+
+            if next_entry_idx is not None:
+                delete_end = paragraphs[next_entry_idx]["start_index"]
+                prefix = "\n\n" if delete_start > 1 else ""
+                payload = f"{prefix}{block_text.strip()}\n\n"
+            else:
+                delete_end = doc_end_index
+                prefix = "\n\n" if delete_start > 1 else ""
+                payload = f"{prefix}{block_text.strip()}\n"
+
+            if delete_end > delete_start:
+                requests.append(
+                    {
+                        "deleteContentRange": {
+                            "range": {
+                                "startIndex": delete_start,
+                                "endIndex": delete_end,
+                            }
+                        }
+                    }
+                )
+
+            requests.append(
+                {
+                    "insertText": {
+                        "location": {"index": delete_start},
+                        "text": payload,
+                    }
+                }
+            )
+
+            self.service.documents().batchUpdate(
+                documentId=doc_id, body={"requests": requests}
+            ).execute()
+
             logger.info(
-                "Entry '%s' already exists in %s — skipping duplicate.",
+                "Updated (overwrote) '%s' in Google Docs (%s).",
                 unique_header,
                 label,
             )
-            return False
+            return True
 
-        prefix = "\n\n" if not full_text.endswith("\n\n") else ""
+        # Append a new entry at the end of the document
+        non_empty_paras = [p for p in paragraphs if p["text"].strip()]
+        prefix = "\n\n" if non_empty_paras else ""
         payload = f"{prefix}{block_text.strip()}\n"
 
         self.service.documents().batchUpdate(
@@ -87,7 +168,7 @@ class GDocsService:
                 "requests": [
                     {
                         "insertText": {
-                            "location": {"index": insert_index},
+                            "location": {"index": doc_end_index},
                             "text": payload,
                         }
                     }
@@ -99,7 +180,7 @@ class GDocsService:
         return True
 
     def append_daily_report(self, report_date: str, report_markdown: str) -> bool:
-        """Append the daily AI report to the end of the biotrack_reports document."""
+        """Append or update the daily AI report in the biotrack_reports document."""
         if not self.reports_doc_id:
             logger.debug("GDOCS_REPORTS_DOC_ID not set — skipping report sync to Google Docs.")
             return False
@@ -112,7 +193,7 @@ class GDocsService:
             cleaned_body = "\n".join(lines[1:]).strip()
 
         block = f"{header}\n\n{cleaned_body}"
-        return self._append_block_if_missing(
+        return self._upsert_block(
             doc_id=self.reports_doc_id,
             unique_header=f"BioTrack AI Report — {report_date}",
             block_text=block,
@@ -122,7 +203,7 @@ class GDocsService:
     def append_daily_telemetry(
         self, telemetry_payload: dict[str, Any], cycling_ftp: int | None = None
     ) -> bool:
-        """Format and append daily telemetry to the end of the biotrack_telemetry document."""
+        """Format and append or update daily telemetry in the biotrack_telemetry document."""
         if not self.telemetry_doc_id:
             logger.debug(
                 "GDOCS_TELEMETRY_DOC_ID not set — skipping telemetry sync to Google Docs."
@@ -137,7 +218,7 @@ class GDocsService:
         formatted_block = self.format_telemetry_block(
             telemetry_payload, cycling_ftp=cycling_ftp
         )
-        return self._append_block_if_missing(
+        return self._upsert_block(
             doc_id=self.telemetry_doc_id,
             unique_header=f"Telemetry: {report_date}",
             block_text=formatted_block,
